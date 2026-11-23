@@ -65,6 +65,7 @@ import androidx.navigation.NavBackStackEntry
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import tw.dailyledger.AmountInput
+import tw.dailyledger.motion.SnackbarHandoff
 import tw.dailyledger.data.AccountType
 import tw.dailyledger.data.Entry
 import tw.dailyledger.data.EntryType
@@ -203,7 +204,8 @@ fun EditorScreen(init: EditorInit) {
     fun releaseImported() = repo.releasePendingPhotos(imported.split('|').filter { it.isNotBlank() })
 
     // [FINAL3] 存檔、刪除、放棄、返回都只做一次（存檔要等資料庫寫完才退頁，這段時間連點會存成兩筆）
-    var leaving by remember { mutableStateOf(false) }
+    val leavingState = remember { mutableStateOf(false) }
+    var leaving by leavingState
     // [FINAL4] 這個記帳頁自己的 back stack entry：存完只退「自己」，不會退到下面的畫面
     val selfEntry = androidx.lifecycle.compose.LocalLifecycleOwner.current as? NavBackStackEntry
     fun popSelf() {
@@ -680,9 +682,9 @@ fun EditorScreen(init: EditorInit) {
         }
     }
     }
-    // 記帳頁下方是數字鍵盤，提示放在標題列下面
+    // 記帳頁下方是數字鍵盤，提示放在標題列下面。打開時下面畫面留下的提示、關閉中的提示都不畫在這裡（SnackbarHandoff）
     SnackbarHost(
-        LocalSnackbar.current,
+        SnackbarHandoff.editorHost(LocalSnackbar.current, leavingState),
         Modifier
             .align(Alignment.TopCenter)
             .statusBarsPadding()

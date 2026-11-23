@@ -57,6 +57,8 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.flow.Flow
 import tw.dailyledger.AmountInput
 import tw.dailyledger.Repo
+import tw.dailyledger.motion.FlowCache
+import tw.dailyledger.motion.SnackbarHandoff
 import tw.dailyledger.data.Account
 import tw.dailyledger.data.Category
 import tw.dailyledger.data.Entry
@@ -98,10 +100,15 @@ data class Lookup(
     fun tagsOf(entryId: Long): List<Tag> = entryTags[entryId].orEmpty().mapNotNull { tags[it] }
 }
 
+/**
+ * 收集資料庫的 Flow。主分頁的清單會先顯示上次的結果、在背景保持訂閱（FlowCache），
+ * 換頁動畫也會等新畫面的清單拿到第一筆結果才開始滑入。
+ */
 @Composable
 fun <T> rememberFlow(initial: T, vararg keys: Any?, factory: () -> Flow<T>): State<T> {
-    val flow = remember(*keys) { factory() }
-    return flow.collectAsStateWithLifecycle(initial)
+    val flow = remember(*keys) { FlowCache.track(factory(), keys, factory) }
+    val start = remember(*keys) { FlowCache.initial(initial, keys, factory) }
+    return flow.collectAsStateWithLifecycle(start)
 }
 
 fun Long.toDate(): LocalDate = LocalDate.ofEpochDay(this)
@@ -133,8 +140,10 @@ fun SubScreen(
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val nav = LocalNav.current
+    // 告訴換頁動畫：新頁面已經組好（EntranceGate 等到這個和清單的第一筆結果才讓它滑入）
+    SideEffect { FlowCache.screenComposed() }
     Scaffold(
-        snackbarHost = { SnackbarHost(LocalSnackbar.current) },
+        snackbarHost = { SnackbarHost(SnackbarHandoff.pageHost(LocalSnackbar.current)) },
         topBar = {
             Row(
                 Modifier

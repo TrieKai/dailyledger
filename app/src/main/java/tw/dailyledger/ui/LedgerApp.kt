@@ -25,9 +25,6 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.NavGraphBuilder
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -37,6 +34,9 @@ import tw.dailyledger.AppEvents
 import tw.dailyledger.MoneyFormat
 import tw.dailyledger.Repo
 import tw.dailyledger.domain.Periods
+import tw.dailyledger.motion.NavMotion
+import tw.dailyledger.motion.SnackbarHandoff
+import tw.dailyledger.motion.rememberTabFadeThrough
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -139,17 +139,17 @@ private fun LedgerNav() {
     }
 
     CompositionLocalProvider(LocalNav provides nav, LocalLookup provides lookup) {
-        // [FINAL3] 換頁用 200ms 淡入淡出（預設 700ms 太慢，也讓「連點」的時間窗變長）
+        // 換頁動畫：往下一層從右邊滑入、表單從底部升起、照片淡入（NavMotion）
         // [FINAL4] 把整個 App（activity）的 lifecycle 交給 TapGuard，用來分辨「換頁中」和「整個 App 暫停」
         val hostLifecycle = LocalLifecycleOwner.current.lifecycle
         CompositionLocalProvider(LocalHostLifecycle provides hostLifecycle) {
         NavHost(
             nav,
             startDestination = "main",
-            enterTransition = { fadeIn(tween(NAV_FADE_MS)) },
-            exitTransition = { fadeOut(tween(NAV_FADE_MS)) },
-            popEnterTransition = { fadeIn(tween(NAV_FADE_MS)) },
-            popExitTransition = { fadeOut(tween(NAV_FADE_MS)) },
+            enterTransition = { NavMotion.enter(this) },
+            exitTransition = { NavMotion.exit(this) },
+            popEnterTransition = { NavMotion.popEnter(this) },
+            popExitTransition = { NavMotion.popExit(this) },
         ) {
             screen("main") { MainTabs() }
             screen(
@@ -218,7 +218,8 @@ private fun MainTabs() {
     val nav = LocalNav.current
     val s = repo.settings
     val startDay by s.monthStartDay.flow.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val tabState = rememberSaveable { mutableIntStateOf(0) }
+    var tab by tabState
     var key by rememberSaveable { mutableIntStateOf(monthKey(Periods.periodOf(LocalDate.now(), s.monthStartDay.value))) }
     var selectedDay by rememberSaveable { mutableLongStateOf(LocalDate.now().toEpochDay()) }
     // 改了每月起始日或遇假日調整，就跳回今天所在的那一期
@@ -272,7 +273,7 @@ private fun MainTabs() {
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(LocalSnackbar.current) },
+        snackbarHost = { SnackbarHost(SnackbarHandoff.pageHost(LocalSnackbar.current)) },
         bottomBar = {
             NavigationBar {
                 Tab.entries.forEachIndexed { i, t ->
@@ -294,7 +295,8 @@ private fun MainTabs() {
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding)) {
+        // 換分頁時新分頁淡入（底部導覽列不在這層裡）
+        Box(Modifier.padding(padding).then(rememberTabFadeThrough(tabState))) {
             tabStates.SaveableStateProvider(tab) {
                 when (tab) {
                     0 -> MonthTransition(month) { m ->
@@ -373,9 +375,6 @@ private object LockSession {
 
     fun awayTooLong(): Boolean = stoppedAt > 0 && System.currentTimeMillis() - stoppedAt > 60_000
 }
-
-// [FINAL3] 換頁時間
-private const val NAV_FADE_MS = 200
 
 /**
  * [FINAL3] 每個畫面都包一層：畫面不在「完全顯示」（RESUMED）時不接受點擊。

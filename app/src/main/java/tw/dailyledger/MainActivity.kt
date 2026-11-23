@@ -7,6 +7,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
+import tw.dailyledger.motion.ComposeTuning
 import tw.dailyledger.ui.LedgerRoot
 
 /** FragmentActivity：指紋解鎖（BiometricPrompt）需要 */
@@ -18,6 +19,8 @@ class MainActivity : FragmentActivity() {
         handleIntent(intent)
         val repo = Repo.get(this)
         setContent { LedgerRoot(repo) }
+        // 無障礙與內容擷取的同步改成每 500ms 一批，不搶換頁動畫的畫格
+        ComposeTuning.install(this)
     }
 
     override fun onResume() {

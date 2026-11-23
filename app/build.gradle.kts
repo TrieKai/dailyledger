@@ -17,12 +17,20 @@ android {
         targetSdk = 35
         // versionCode 一直維持 3：各版可以互相覆蓋安裝（不能降版就只能解除安裝，帳本會被清掉）
         versionCode = 3
-        versionName = "3.3"
+        versionName = "5.7"
     }
 
     buildTypes {
+        // 裝到手機的是 release：不可偵錯，系統才會預先編譯，動畫才順
         release {
             isMinifyEnabled = false
+            // 手機上的版本從 v3.3 起都用這台 Mac 的 ~/.android/debug.keystore 簽章，換金鑰就不能覆蓋安裝
+            signingConfig = signingConfigs.getByName("debug")
+        }
+        // 和 release 一樣，另外可以用 Perfetto、dumpsys gfxinfo 分析效能
+        create("profileable") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
         }
     }
 
