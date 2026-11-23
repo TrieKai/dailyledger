@@ -46,7 +46,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +61,10 @@ import tw.dailyledger.domain.Fx
 import tw.dailyledger.domain.Periods
 import tw.dailyledger.domain.Stocks
 import tw.dailyledger.formatMoney
+import tw.dailyledger.motion.ChartEntrance
+import tw.dailyledger.motion.RankReveal
+import tw.dailyledger.motion.donutVisibleSweep
+import tw.dailyledger.motion.rememberChartEntrance
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlinx.coroutines.launch
@@ -67,6 +73,8 @@ import kotlin.math.roundToInt // [R3C]
 import androidx.compose.ui.layout.Layout // [R3C]
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 
 data class Slice(val id: Long, val label: String, val emoji: String, val color: Long, val cents: Long, val count: Int)
@@ -264,7 +272,14 @@ private fun Breakdown(bookId: Long, month: YearMonth, yearMode: Boolean, startDa
             EmptyHint("這段期間沒有${label}紀錄")
             return@Column
         }
-        Donut(slices, total, if (yearMode) "全年$label" else "${month.monthValue}月$label")
+        val donutLabel = if (yearMode) "全年$label" else "${month.monthValue}月$label"
+        // 圖表進場（圓環、排行比例條、每日長條共用一個時鐘）：這個檢視出現時，或換了期間、收支、分組的新資料到齊時才重新開始。
+        // 進場的 key（標題＋排行的項目與順序）只在資料變了的時候更新：換月份時會先用舊資料配新標題畫幾格，
+        // 等新資料到了才開始，不會開始兩次；同一段期間多記一筆，排行的項目與順序沒變就不重來。重新開始時圓餅圖的選取一併取消
+        val ids = slices.map { it.id }
+        val entranceKey = remember(ids, total) { donutLabel to ids }
+        val entrance = rememberChartEntrance(entranceKey)
+        Donut(slices, total, donutLabel, entrance)
         Text(
             "平均每天 ${formatMoney(avgBase / days)}" + (if (partial) "（已過 $days 天）" else "") + "・共 ${filtered.size} 筆",
             style = MaterialTheme.typography.bodySmall,
@@ -283,44 +298,74 @@ private fun Breakdown(bookId: Long, month: YearMonth, yearMode: Boolean, startDa
         }
         // [R3C] 排行是圓餅圖唯一的圖例：緊接在圓餅圖下面，每日（每月）分布移到排行後面
         SectionTitle("排行")
-        // [G1] 每一列都能展開，列出算進這個數字的紀錄（點紀錄進編輯）；類別有多個子分類時先列子分類
-        slices.forEach { s ->
-            val open = expanded == s.id
-            RankRow(s, total, expanded = open) { expanded = if (open) Long.MIN_VALUE else s.id }
-            if (open) {
-                val list = filtered.filter { belongsTo(it, groupBy, s.id, lk) }
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
-                ) {
-                    val subs: List<Slice> = if (groupBy != 0) {
-                        emptyList()
-                    } else {
-                        list.groupBy { it.categoryId ?: -1L }
-                            .map { (id, l) ->
-                                val c = lk.categories[id]
-                                Slice(id, c?.name ?: "未分類", c?.emoji ?: "❔", c?.color ?: 0xFF9E9E9E, l.sumOf { lk.toBase(it) }, l.size)
-                            }.sortedByDescending { it.cents }
-                    }
-                    if (subs.size > 1) {
-                        subs.forEach { sub ->
-                            val subOpen = expandedSub == sub.id
-                            Box(Modifier.padding(start = 24.dp)) {
-                                RankRow(sub, s.cents, small = true, expanded = subOpen) { expandedSub = if (subOpen) Long.MIN_VALUE else sub.id }
+        // [G1] 每一列都能展開，列出算進這個數字的紀錄（點紀錄進編輯）。
+        // 展開後是一棵樹：類別先列子類別，直接記在這個類別的帳目算一個「未分細項」群組，跟子類別一樣可以展開；
+        // 帳目永遠在最內層，每往下一層縮排 24dp。展開時從高度 0 長出、收合時往上收（RankReveal）。
+        // 換分組、收支或期間時，展開的列直接收起，不播收合動畫
+        key(groupBy, type, start, end) {
+            slices.forEach { s ->
+                key(s.id) {
+                    val open = expanded == s.id
+                    RankRow(s, total, expanded = open, entrance = entrance) { expanded = if (open) Long.MIN_VALUE else s.id }
+                    RankReveal(
+                        open,
+                        Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                    ) {
+                        val list = filtered.filter { belongsTo(it, groupBy, s.id, lk) }
+                        val groups = if (groupBy == 0) categoryGroups(s.id, list, lk) else emptyList()
+                        if (hasSubcategories(groups, s.id)) {
+                            // 群組的展開狀態跟著第一層（expandedSub 的 key 有 expanded）：
+                            // 第一層收起或改展開另一列時，群組裡的帳目直接拿掉，只有群組列跟著收回
+                            key(expanded) {
+                                groups.forEach { g ->
+                                    key(g.id) {
+                                        val subOpen = expandedSub == g.id
+                                        Box(Modifier.padding(start = TreeIndent)) {
+                                            RankRow(g, s.cents, small = true, expanded = subOpen, entrance = entrance) {
+                                                expandedSub = if (subOpen) Long.MIN_VALUE else g.id
+                                            }
+                                        }
+                                        RankReveal(subOpen) {
+                                            ReportEntries(list.filter { (it.categoryId ?: -1L) == g.id }, level = 2)
+                                        }
+                                    }
+                                }
                             }
-                            if (subOpen) ReportEntries(list.filter { (it.categoryId ?: -1L) == sub.id })
+                        } else {
+                            // 沒有子類別（或依帳戶、成員、標籤分組）：帳目直接列在下一層
+                            ReportEntries(list, level = 1)
                         }
-                    } else {
-                        ReportEntries(list)
                     }
                 }
             }
         }
         SectionTitle(if (yearMode) "每月分布" else "每日分布") // [R3C] 從排行前面移過來
-        PeriodBars(filtered, start, end, yearMode, startDay, accent, label)
+        PeriodBars(filtered, start, end, yearMode, startDay, accent, label, entrance)
     }
 }
+
+/** 排行樹每往下一層的縮排 */
+private val TreeIndent = 24.dp
+
+/** 直接記在大類別（沒選子類別）的帳目，在展開的類別裡用這個名字當成一個群組 */
+internal const val OWN_ENTRIES_LABEL = "未分細項"
+
+/**
+ * 展開的類別 [parentId] 裡的群組：各個子類別，加上直接記在這個類別的帳目（名稱是「未分細項」，用類別自己的圖示和顏色），
+ * 依金額由大到小（金額相同時照第一筆出現的順序）。
+ */
+internal fun categoryGroups(parentId: Long, list: List<Entry>, lk: Lookup): List<Slice> =
+    list.groupBy { it.categoryId ?: -1L }
+        .map { (id, l) ->
+            val c = lk.categories[id]
+            val name = if (id == parentId) OWN_ENTRIES_LABEL else c?.name ?: "未分類"
+            Slice(id, name, c?.emoji ?: "❔", c?.color ?: 0xFF9E9E9E, l.sumOf { lk.toBase(it) }, l.size)
+        }.sortedByDescending { it.cents }
+
+/** 只要有一個真正的子類別就列群組；只有直接記在類別的帳目時，帳目直接列出來 */
+internal fun hasSubcategories(groups: List<Slice>, parentId: Long): Boolean = groups.any { it.id != parentId }
 
 /** [G1] 這筆紀錄屬於排行的哪一列（和 slicesOf 的分組方式一致） */
 private fun belongsTo(e: Entry, groupBy: Int, id: Long, lk: Lookup): Boolean = when (groupBy) {
@@ -330,13 +375,30 @@ private fun belongsTo(e: Entry, groupBy: Int, id: Long, lk: Lookup): Boolean = w
     else -> lk.entryTags[e.id].orEmpty().ifEmpty { listOf(-1L) }.contains(id)
 }
 
-/** [G1] 報表展開後列出的紀錄：一次列 30 筆，筆數多（年報）時可以再多顯示 */
+/**
+ * 每串帳目先顯示幾筆。一次 30 筆時，Pixel 6a 上展開動畫的第一格要卡 130ms 左右；「再顯示」仍是每次加 30 筆
+ */
+private const val ENTRY_ROWS = 15
+
+/** 單筆排行先顯示幾筆 */
+private const val RANK_ROWS = 5
+
+/**
+ * [G1] 報表列出的紀錄：先列 [initialRows] 筆，筆數多（年報）時可以再多顯示。
+ * [level] 是在排行樹裡的層級，每一層往右縮排 24dp（「再顯示」按鈕不縮排）
+ */
 @Composable
-private fun ReportEntries(list: List<Entry>) {
+private fun ReportEntries(list: List<Entry>, level: Int = 0, initialRows: Int = ENTRY_ROWS) {
     val nav = LocalNav.current
-    var limit by rememberSaveable(list.size) { mutableIntStateOf(30) }
+    var limit by rememberSaveable(list.size) { mutableIntStateOf(initialRows) }
     list.take(limit).forEach { e ->
-        EntryRow(e, onClick = { nav.navigate(Routes.entry(id = e.id)) }, showDate = true)
+        if (level > 0) {
+            Box(Modifier.padding(start = TreeIndent * level)) {
+                EntryRow(e, onClick = { nav.navigate(Routes.entry(id = e.id)) }, showDate = true)
+            }
+        } else {
+            EntryRow(e, onClick = { nav.navigate(Routes.entry(id = e.id)) }, showDate = true)
+        }
     }
     val left = list.size - limit
     if (left > 0) {
@@ -378,40 +440,117 @@ private fun slicesOf(list: List<Entry>, groupBy: Int, lk: Lookup): List<Slice> =
     }
 }.sortedByDescending { it.cents }
 
+/** 圓餅圖沒有選取任何一塊 */
+internal const val NO_SLICE = Long.MIN_VALUE
+
+/** 圓環的寬度 */
+private val DonutStroke = 32.dp
+
+/**
+ * 圓餅圖。點圓環選取一塊：其他塊變暗，中間改顯示這一塊的名稱、比例與金額；再點一次、或點中間的洞，回到總額。
+ * 點擊沒有漣漪，在圓環上拖曳照樣捲動頁面。[entrance] 換成新的（新的檢視、期間、收支、分組）時取消選取，圓環從 12 點鐘方向順時針畫出
+ */
 @Composable
-fun Donut(slices: List<Slice>, total: Long, label: String) {
+fun Donut(slices: List<Slice>, total: Long, label: String, entrance: ChartEntrance? = null) {
     val track = MaterialTheme.colorScheme.surfaceVariant
     // [R2E] 圓環跟著系統字級放大（200～260dp）；中央只用色環內圈的寬度，金額放不下先縮字
     val ring = (200.dp * LocalDensity.current.fontScale).coerceIn(200.dp, 260.dp)
+    val selection = remember(entrance) { mutableLongStateOf(NO_SLICE) }
+    val chosen = slices.firstOrNull { it.id == selection.longValue }
+    val latestSlices by rememberUpdatedState(slices)
     Box(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(ring)) {
-            val stroke = 32.dp.toPx()
+        Canvas(
+            Modifier
+                .size(ring)
+                .pointerInput(selection) {
+                    detectTapGestures { o ->
+                        donutSelection(o.x, o.y, size.width.toFloat(), DonutStroke.toPx(), latestSlices, selection.longValue)
+                            ?.let { selection.longValue = it }
+                    }
+                },
+        ) {
+            val stroke = DonutStroke.toPx()
             val topLeft = Offset(stroke / 2, stroke / 2)
             val arcSize = Size(size.width - stroke, size.height - stroke)
             drawArc(track, 0f, 360f, false, topLeft, arcSize, style = Stroke(stroke))
             val sum = slices.sumOf { it.cents }.coerceAtLeast(1)
             val gap = if (slices.size > 1) 1.5f else 0f
+            val progress = entrance?.donut() ?: 1f
+            val selected = selection.longValue
             var startAngle = -90f
             slices.forEach { s ->
                 val sweep = 360f * s.cents / sum
-                drawArc(Color(s.color), startAngle + gap / 2, (sweep - gap).coerceAtLeast(0.6f), false, topLeft, arcSize, style = Stroke(stroke))
+                // 進場時只畫到目前轉到的角度；還沒轉到的塊不畫
+                val shown = donutVisibleSweep(startAngle, sweep, progress)
+                if (shown > 0f) {
+                    val argb = if (selected == NO_SLICE || s.id == selected) s.color else dimmedArgb(s.color)
+                    drawArc(Color(argb), startAngle + gap / 2, (shown - gap).coerceAtLeast(0.6f), false, topLeft, arcSize, style = Stroke(stroke))
+                }
                 startAngle += sweep
             }
         }
-        Column(Modifier.width(ring - 32.dp * 2 - 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-            FitText(formatMoney(total), MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center) // [R2E]
+        Column(Modifier.width(ring - DonutStroke * 2 - 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                donutCenterLabel(label, chosen, total),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            FitText(formatMoney(chosen?.cents ?: total), MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center) // [R2E]
         }
     }
 }
 
+/**
+ * 點在圓餅圖 ([size]：Canvas 邊長，[stroke]：圓環寬度) 的 ([x], [y])，新的選取是哪一塊：
+ * 點在某一塊上選它，再點同一塊、或點中間的洞就回到總額（[NO_SLICE]）。圓環內外各多算 0.3 個圓環寬度；
+ * 點在圓環外面回傳 null，選取不變。
+ */
+internal fun donutSelection(x: Float, y: Float, size: Float, stroke: Float, slices: List<Slice>, selected: Long): Long? {
+    if (size <= 0f || slices.isEmpty()) return null
+    val r = size / 2f
+    val dx = x - r
+    val dy = y - r
+    val d = hypot(dx, dy)
+    if (d > r + stroke * 0.3f) return null // 圓環外面
+    var id = NO_SLICE
+    if (d >= r - stroke * 1.3f) { // 在圓環上；再往內是中間的洞
+        var deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())) + 90.0 // 從 12 點鐘方向順時針
+        if (deg < 0) deg += 360.0
+        val sum = slices.sumOf { it.cents }
+        if (sum <= 0) return null
+        var end = 0.0
+        for (s in slices) {
+            end += s.cents * 360.0 / sum
+            if (deg < end) {
+                id = s.id
+                break
+            }
+        }
+    }
+    return if (id == NO_SLICE || id == selected) NO_SLICE else id
+}
+
+/** 選了某一塊時，其他塊的顏色（ARGB）：不透明度剩 30% */
+internal fun dimmedArgb(argb: Long): Long {
+    val alpha = (((argb ushr 24) and 0xFF) * 0.3f).roundToInt().toLong()
+    return (argb and 0xFFFFFF) or (alpha shl 24)
+}
+
+/** 圓餅圖中間的小字：沒有選取時是「11月支出」這類標題，選了一塊是它的名稱與佔總額的比例 */
+internal fun donutCenterLabel(label: String, chosen: Slice?, total: Long): String = when {
+    chosen == null -> label
+    total <= 0 -> chosen.label
+    else -> chosen.label + " " + String.format(Locale.US, "%.1f%%", chosen.cents * 100.0 / total)
+}
+
 @Composable
-private fun PeriodBars(entries: List<Entry>, start: LocalDate, end: LocalDate, yearMode: Boolean, startDay: Int, color: Color, label: String) {
+private fun PeriodBars(entries: List<Entry>, start: LocalDate, end: LocalDate, yearMode: Boolean, startDay: Int, color: Color, label: String, entrance: ChartEntrance?) {
     val lk = LocalLookup.current
     val n = if (yearMode) 12 else (end.toEpochDay() - start.toEpochDay() + 1).toInt()
     // [G1] 年模式按「期」分組（起始日不是 1 號時，每根長條等於那個月的月報金額）
@@ -456,7 +595,42 @@ private fun PeriodBars(entries: List<Entry>, start: LocalDate, end: LocalDate, y
         description = description,
         mark = if (hasData) shown else -1,
         callout = if (hasData) (if (picked >= 0) "" else "最高 ") + "${nameOf(shown)}　${formatMoney(totals[shown])}" else null,
+        entrance = entrance,
     )
+    // 長條下方：沒選長條時是「單筆排行」，這段期間的紀錄依金額由大到小，先列 5 筆；
+    // 選了某一根就改列那一天（年模式是那個月）的紀錄，也是由大到小
+    if (entries.isNotEmpty()) {
+        val ranked = remember(entries, lk) { rankByAmount(entries, lk) }
+        if (picked < 0) {
+            // 換期間時回到 5 筆
+            key(start, yearMode) {
+                SectionTitle("單筆排行")
+                ReportEntries(ranked, initialRows = RANK_ROWS)
+            }
+        } else {
+            val picks = remember(entries, picked, start, yearMode, startDay, lk) { barEntries(entries, picked, start, yearMode, startDay, lk) }
+            SectionTitle(nameOf(picked) + if (picks.isEmpty()) " 沒有紀錄" else " · ${picks.size} 筆")
+            if (picks.isNotEmpty()) ReportEntries(picks)
+        }
+    }
+}
+
+/** 單筆排行：紀錄依金額（換成本位幣的絕對值）由大到小；金額相同時保持原本的順序 */
+internal fun rankByAmount(entries: List<Entry>, lk: Lookup): List<Entry> {
+    val amount = LongArray(entries.size) { abs(lk.toBase(entries[it])) }
+    return entries.indices.sortedByDescending { amount[it] }.map { entries[it] }
+}
+
+/** 每日（每月）分布的第 [index] 根長條：那一天（年模式是那一期）的紀錄，依金額由大到小 */
+internal fun barEntries(entries: List<Entry>, index: Int, start: LocalDate, yearMode: Boolean, startDay: Int, lk: Lookup): List<Entry> {
+    val picks = if (yearMode) {
+        val target = Periods.periodOf(start, startDay).plusMonths(index.toLong())
+        entries.filter { Periods.periodOf(it.epochDay.toDate(), startDay) == target }
+    } else {
+        val day = start.toEpochDay() + index
+        entries.filter { it.epochDay == day }
+    }
+    return picks.sortedByDescending { abs(lk.toBase(it)) }
 }
 
 @Composable
@@ -473,6 +647,8 @@ fun Bars(
     // [R3C] mark：要標示的那一根（底軌改用長條顏色）；callout：標在那一根正上方的文字（日期與金額）
     mark: Int = -1,
     callout: String? = null,
+    // 進場：長條由左到右依序從底部長高（底軌與標示不動）
+    entrance: ChartEntrance? = null,
 ) {
     val max = max(values.maxOrNull() ?: 0L, second?.maxOrNull() ?: 0L)
     val track = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
@@ -543,9 +719,10 @@ fun Bars(
             values.forEachIndexed { i, v ->
                 val x0 = i * slot + slot * 0.2f
                 drawRoundRect(if (i == mark) markTrack else track, Offset(x0, 0f), Size(barW * groups, size.height), CornerRadius(barW / 2)) // [R3C]
+                val grow = entrance?.bar(i, values.size) ?: 1f
                 listOfNotNull(v to color, second?.getOrNull(i)?.let { it to secondColor }).forEachIndexed { g, (value, c) ->
                     if (value > 0 && max > 0) {
-                        val h = (size.height * value / max).coerceAtLeast(barW)
+                        val h = (size.height * value / max).coerceAtLeast(barW) * grow
                         val fill = if (highlight >= 0 && i != highlight) c.copy(alpha = 0.35f) else c // [R2E]
                         drawRoundRect(fill, Offset(x0 + g * barW, size.height - h), Size(barW, h), CornerRadius(barW / 2))
                     }
@@ -561,8 +738,9 @@ fun Bars(
     }
 }
 
+/** 排行的一列；[entrance] 進場時比例條由左填滿 */
 @Composable
-fun RankRow(s: Slice, total: Long, small: Boolean = false, expanded: Boolean? = null, onClick: (() -> Unit)? = null) {
+fun RankRow(s: Slice, total: Long, small: Boolean = false, expanded: Boolean? = null, entrance: ChartEntrance? = null, onClick: (() -> Unit)? = null) {
     val pct = if (total == 0L) 0f else s.cents.toFloat() / total
     // [G1] 沒有動作的列不加點擊（不會出現沒反應的漣漪）；能展開的列有箭頭，讀螢幕唸「已展開／已收合」
     Row(
@@ -594,7 +772,7 @@ fun RankRow(s: Slice, total: Long, small: Boolean = false, expanded: Boolean? = 
                 Text(formatMoney(s.cents), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
             }
             Spacer(Modifier.height(5.dp))
-            ProgressBar(pct, Color(s.color), MaterialTheme.colorScheme.surfaceVariant)
+            ProgressBar(pct * (entrance?.fill() ?: 1f), Color(s.color), MaterialTheme.colorScheme.surfaceVariant)
         }
         if (expanded != null) {
             Spacer(Modifier.width(4.dp))
@@ -640,18 +818,28 @@ private fun Trend(bookId: Long, startDay: Int, onLoaded: () -> Unit = {}, onMont
     Column {
         SectionTitle("近 12 個月收支")
         if (entriesOrNull == null) return@Column // [R2E]
+        // 圖表進場：趨勢檢視出現、資料到齊時，長條與折線一起開始；之後資料再變也不重來
+        val entrance = rememberChartEntrance(Unit)
         Row(Modifier.padding(horizontal = 16.dp)) {
             LegendDot(inc, "收入")
             Spacer(Modifier.width(16.dp))
             LegendDot(exp, "支出")
         }
         Spacer(Modifier.height(6.dp))
-        Bars(rows.map { it.second }, inc, listOf("${months.first().monthValue}月", "", "${last.monthValue}月"), rows.map { it.third }, exp)
+        Bars(
+            rows.map { it.second },
+            inc,
+            listOf("${months.first().monthValue}月", "", "${last.monthValue}月"),
+            rows.map { it.third },
+            exp,
+            entrance = entrance,
+        )
         SectionTitle("累計結餘")
         LineChart(
             rows.runningFold(0L) { acc, r -> acc + r.second - r.third }.drop(1),
             MaterialTheme.colorScheme.primary,
             listOf("${months.first().monthValue}月", "${last.monthValue}月"),
+            entrance = entrance,
         )
         SectionTitle("每月明細")
         // [G1] 加表頭；數字靠右、用等寬數字對齊位數；點一列看那個月的收支
@@ -689,7 +877,14 @@ private fun Trend(bookId: Long, startDay: Int, onLoaded: () -> Unit = {}, onMont
 }
 
 @Composable
-fun LineChart(values: List<Long>, color: Color, labels: List<String> = emptyList(), hideValues: Boolean = false /* [R3C] 隱藏金額：只畫線不標數字 */) {
+fun LineChart(
+    values: List<Long>,
+    color: Color,
+    labels: List<String> = emptyList(),
+    hideValues: Boolean = false, // [R3C] 隱藏金額：只畫線不標數字
+    // 進場：零線、折線與圓點一起由左往右畫出
+    entrance: ChartEntrance? = null,
+) {
     val zeroColor = MaterialTheme.colorScheme.outlineVariant
     Column(Modifier.padding(horizontal = 16.dp)) {
         Canvas(
@@ -698,16 +893,15 @@ fun LineChart(values: List<Long>, color: Color, labels: List<String> = emptyList
                 .height(120.dp),
         ) {
             if (values.isEmpty()) return@Canvas
-            val maxV = max(values.max(), 0L).toFloat()
-            val minV = minOf(values.min(), 0L).toFloat()
-            val span = (maxV - minV).takeIf { it > 0 } ?: 1f
-            fun y(v: Long) = size.height - (v - minV) / span * size.height
-            val step = if (values.size > 1) size.width / (values.size - 1) else 0f
-            drawLine(zeroColor, Offset(0f, y(0)), Offset(size.width, y(0)), strokeWidth = 2f)
-            val path = Path()
-            values.forEachIndexed { i, v -> if (i == 0) path.moveTo(0f, y(v)) else path.lineTo(i * step, y(v)) }
-            drawPath(path, color, style = Stroke(width = 3.dp.toPx()))
-            values.forEachIndexed { i, v -> drawCircle(color, 4.dp.toPx(), Offset(i * step, y(v))) }
+            val drawn = entrance?.line() ?: 1f
+            if (drawn < 1f) {
+                // 只裁右邊；畫完就不裁，兩端的圓點才完整
+                clipRect(left = -CLIP_FAR, top = -CLIP_FAR, right = size.width * drawn, bottom = CLIP_FAR) {
+                    drawLineChart(values, color, zeroColor)
+                }
+            } else {
+                drawLineChart(values, color, zeroColor)
+            }
         }
         if (labels.isNotEmpty()) {
             Row(Modifier.fillMaxWidth()) {
@@ -726,6 +920,23 @@ fun LineChart(values: List<Long>, color: Color, labels: List<String> = emptyList
             )
         }
     }
+}
+
+/** 折線進場時裁切範圍的上、下、左邊：夠遠，只有右邊會切到 */
+private const val CLIP_FAR = 100_000f
+
+/** 折線圖：零線、折線與每個點的圓點 */
+private fun DrawScope.drawLineChart(values: List<Long>, color: Color, zeroColor: Color) {
+    val maxV = max(values.max(), 0L).toFloat()
+    val minV = minOf(values.min(), 0L).toFloat()
+    val span = (maxV - minV).takeIf { it > 0 } ?: 1f
+    fun y(v: Long) = size.height - (v - minV) / span * size.height
+    val step = if (values.size > 1) size.width / (values.size - 1) else 0f
+    drawLine(zeroColor, Offset(0f, y(0)), Offset(size.width, y(0)), strokeWidth = 2f)
+    val path = Path()
+    values.forEachIndexed { i, v -> if (i == 0) path.moveTo(0f, y(v)) else path.lineTo(i * step, y(v)) }
+    drawPath(path, color, style = Stroke(width = 3.dp.toPx()))
+    values.forEachIndexed { i, v -> drawCircle(color, 4.dp.toPx(), Offset(i * step, y(v))) }
 }
 
 @Composable
@@ -806,11 +1017,14 @@ private fun AssetsReport() {
                 Text("計算中…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
+            // 圖表進場：趨勢算好、折線第一次出現時由左往右畫出；之後股價更新重算不重來
+            val entrance = rememberChartEntrance(Unit)
             LineChart(
                 trend.map { it.second },
                 MaterialTheme.colorScheme.primary,
                 listOf("${trend.first().first.monthValue}月", "${trend.last().first.monthValue}月"),
                 hideValues = hide, // [R3C]
+                entrance = entrance,
             )
         }
         if (trades.isNotEmpty()) {

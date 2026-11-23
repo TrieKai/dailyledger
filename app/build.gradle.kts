@@ -17,7 +17,7 @@ android {
         targetSdk = 35
         // versionCode 一直維持 3：各版可以互相覆蓋安裝（不能降版就只能解除安裝，帳本會被清掉）
         versionCode = 3
-        versionName = "5.7"
+        versionName = "6.7"
     }
 
     buildTypes {
