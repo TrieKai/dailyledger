@@ -40,13 +40,11 @@ import tw.dailyledger.data.Entry
 import tw.dailyledger.data.EntryType
 import tw.dailyledger.data.Tag
 import tw.dailyledger.domain.LedgerMatcher
-import tw.dailyledger.domain.QuickParse
 import tw.dailyledger.formatMoney
 import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
-import kotlin.math.roundToLong
 
 /** code：Notion 回應的 HTTP 狀態碼（例如 401 金鑰無效）；連線失敗等其他情況是 0 */
 class NotionException(message: String, val code: Int = 0) : Exception(message)
@@ -260,11 +258,23 @@ object NotionSync {
         Repo.get(app).scope.launch { runCatching { sync(app, background = false) } }
     }
 
-    /** 匯入還沒勾「已匯入」的資料列；回傳匯入筆數 */
-    suspend fun sync(context: Context, background: Boolean): Int = mutex.withLock {
+    /**
+     * 匯入還沒勾「已匯入」的資料列；回傳匯入筆數。
+     * 匯入成功後接著把收件匣上的修改與刪除讀回 app（NotionMirror，以 Notion 為準），讀回完成才返回。
+     */
+    suspend fun sync(context: Context, background: Boolean): Int {
+        val result = mutex.withLock { importInbox(context, background) } ?: return 0
+        if (result.succeeded) NotionMirror.run(context.applicationContext)
+        return result.imported
+    }
+
+    private class ImportResult(val imported: Int, val succeeded: Boolean)
+
+    /** 匯入；沒有連結時是 null。失敗原因記在狀態與設定裡 */
+    private suspend fun importInbox(context: Context, background: Boolean): ImportResult? {
         val token = token(context)
         val dsId = dataSourceId(context)
-        if (token.isEmpty() || dsId.isEmpty()) return 0
+        if (token.isEmpty() || dsId.isEmpty()) return null
         lastAttempt = System.currentTimeMillis()
         _state.update { it.copy(syncing = true) }
         // 一次匯入上百筆要好幾分鐘：同步期間維持前景服務，關掉螢幕也不會被系統中斷
@@ -306,33 +316,27 @@ object NotionSync {
                     ?: dao.insertTag(Tag(name = TAG_NAME, color = 0xFF10A37F))
                 val today = LocalDate.now()
                 for (row in rows) {
-                    val parsed = QuickParse.parse(row.title, row.createdDate ?: today)
-                    val amount = row.amount ?: parsed.amount
-                    val result: String
-                    if (amount == null || amount <= 0 || amount > 1e10) {
-                        result = "沒有匯入：找不到金額。填好「金額」後，取消勾選「已匯入」就會重試"
-                        skipped++
-                    } else {
-                        val type = matcher.type(row.type, parsed.income, row.text)
-                        val cat = matcher.category(type, row.category, row.text)
-                        val acc = matcher.account(row.account, row.text, repo.settings.lastAccount.value)
-                        if (acc == null) {
-                            result = "沒有匯入：App 裡沒有可用的帳戶"
+                    val result = when (val m = InboxMapping.of(row, matcher, repo.settings.lastAccount.value, today)) {
+                        InboxMapping.NoAmount -> {
                             skipped++
-                        } else {
-                            val day = row.date ?: parsed.date ?: row.createdDate ?: today
-                            val note = row.note ?: matcher.note(parsed.rest, cat, acc)
+                            "沒有匯入：找不到金額。填好「金額」後，取消勾選「已匯入」就會重試"
+                        }
+                        InboxMapping.NoAccount -> {
+                            skipped++
+                            "沒有匯入：App 裡沒有可用的帳戶"
+                        }
+                        is InboxMapping.Fields -> {
                             val entry = Entry(
-                                bookId = bookId, type = type, amount = (amount * 100).roundToLong(), accountId = acc.id,
-                                categoryId = cat?.id, note = note.take(100), epochDay = day.toEpochDay(),
+                                bookId = bookId, type = m.type, amount = m.amount, accountId = m.account.id,
+                                categoryId = m.category?.id, note = m.note, epochDay = m.day.toEpochDay(),
                                 autoKey = "notion:${row.pageId}",
                             )
                             val id = dao.insertEntry(entry)
-                            val catLabel = cat?.let { c -> c.parentId?.let { p -> "${categories[p]?.name}/${c.name}" } ?: c.name } ?: "未分類"
-                            result = if (id > 0) {
+                            val catLabel = m.category?.let { c -> c.parentId?.let { p -> "${categories[p]?.name}/${c.name}" } ?: c.name } ?: "未分類"
+                            if (id > 0) {
                                 dao.setEntryTags(id, listOf(tagId))
                                 imported += "${row.title.ifBlank { catLabel }} ${formatMoney(entry.amount)}"
-                                "已匯入：${day.monthValue}/${day.dayOfMonth} ${EntryType.label(type)} $catLabel・${acc.name}・${formatMoney(entry.amount)}"
+                                "已匯入：${m.day.monthValue}/${m.day.dayOfMonth} ${EntryType.label(m.type)} $catLabel・${m.account.name}・${formatMoney(entry.amount)}"
                             } else {
                                 "之前已匯入過（不重複記帳）"
                             }
@@ -383,7 +387,7 @@ object NotionSync {
         if (background && imported.isNotEmpty()) notify(context, imported)
         // [R2B] 背景同步發現金鑰失效：只在第一次失效時通知一次，不會每 15 分鐘都跳
         if (background && authFailed && !wasAuthFailed) notifyAuthFailed(context)
-        imported.size
+        return ImportResult(imported.size, succeeded = !failed)
     }
 
     private fun notify(context: Context, items: List<String>) {
