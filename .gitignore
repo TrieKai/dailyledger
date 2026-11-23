@@ -1,0 +1,13 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+.DS_Store
+*.apk
+*.aab
+*.jks
+*.keystore
+# 第三方設計工具（impeccable skill 的複本），不是 App 原始碼
+.claude/

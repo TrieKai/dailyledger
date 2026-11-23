@@ -1,0 +1,143 @@
+package tw.dailyledger.notion
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+
+/** 「記帳收件匣」資料庫的欄位 */
+object InboxSchema {
+    const val DB_TITLE = "記帳收件匣"
+    const val TITLE = "名稱"
+    const val AMOUNT = "金額"
+    const val TYPE = "類型"
+    const val CATEGORY = "分類"
+    const val ACCOUNT = "帳戶"
+    const val DATE = "日期"
+    const val NOTE = "備註"
+    const val DONE = "已匯入"
+    const val RESULT = "匯入結果"
+
+    const val DESCRIPTION =
+        "日常帳本 App 的記帳收件匣：一筆一列。名稱寫品項（例如 午餐），金額填數字，類型選支出或收入，" +
+            "日期填當天（台灣時間），分類、帳戶知道才填，已匯入不要勾。App 匯入後會自動勾選並寫上匯入結果。"
+
+    /** 建立資料庫用的欄位定義（標題欄另外處理） */
+    fun columns(): JSONObject {
+        fun text() = JSONObject().put("rich_text", JSONObject())
+        return JSONObject()
+            .put(AMOUNT, JSONObject().put("number", JSONObject().put("format", "number_with_commas")))
+            .put(
+                TYPE,
+                JSONObject().put(
+                    "select",
+                    JSONObject().put(
+                        "options",
+                        JSONArray()
+                            .put(JSONObject().put("name", "支出").put("color", "red"))
+                            .put(JSONObject().put("name", "收入").put("color", "green")),
+                    ),
+                ),
+            )
+            .put(CATEGORY, text())
+            .put(ACCOUNT, text())
+            .put(DATE, JSONObject().put("date", JSONObject()))
+            .put(NOTE, text())
+            .put(DONE, JSONObject().put("checkbox", JSONObject()))
+            .put(RESULT, text())
+    }
+
+    fun allColumns(): JSONObject = columns().put(TITLE, JSONObject().put("title", JSONObject()))
+}
+
+/** 從 Notion 讀到的一列（欄位可能沒填，之後再用整句話補） */
+data class InboxRow(
+    val pageId: String,
+    val title: String,
+    val amount: Double?,
+    val type: String?,
+    val category: String?,
+    val account: String?,
+    val date: LocalDate?,
+    val note: String?,
+    val createdDate: LocalDate?,
+) {
+    /** 拿來對分類、帳戶的整段文字 */
+    val text: String get() = listOfNotNull(title, category, account, note).joinToString(" ")
+}
+
+object NotionRows {
+    fun parse(page: JSONObject, zone: ZoneId): InboxRow {
+        val props = page.optJSONObject("properties") ?: JSONObject()
+        val all = props.keys().asSequence().mapNotNull { k -> props.optJSONObject(k)?.let { k to it } }.toList()
+        fun byName(name: String) = props.optJSONObject(name)
+        val titleProp = byName(InboxSchema.TITLE)?.takeIf { it.optString("type") == "title" }
+            ?: all.firstOrNull { it.second.optString("type") == "title" }?.second
+        val amountProp = byName(InboxSchema.AMOUNT)
+            ?: all.firstOrNull { it.second.optString("type") == "number" }?.second
+        return InboxRow(
+            pageId = page.optString("id"),
+            title = text(titleProp).orEmpty().trim(),
+            amount = number(amountProp),
+            type = text(byName(InboxSchema.TYPE))?.trim()?.ifEmpty { null },
+            category = text(byName(InboxSchema.CATEGORY))?.trim()?.ifEmpty { null },
+            account = text(byName(InboxSchema.ACCOUNT))?.trim()?.ifEmpty { null },
+            date = date(byName(InboxSchema.DATE), zone),
+            note = text(byName(InboxSchema.NOTE))?.trim()?.ifEmpty { null },
+            createdDate = page.optString("created_time").takeIf { it.isNotEmpty() }
+                ?.let { runCatching { Instant.parse(it).atZone(zone).toLocalDate() }.getOrNull() },
+        )
+    }
+
+    fun plain(arr: JSONArray?): String {
+        if (arr == null) return ""
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            sb.append(o.optString("plain_text").ifEmpty { o.optJSONObject("text")?.optString("content").orEmpty() })
+        }
+        return sb.toString()
+    }
+
+    /** 任何欄位類型轉成文字 */
+    fun text(p: JSONObject?): String? {
+        p ?: return null
+        return when (p.optString("type")) {
+            "title" -> plain(p.optJSONArray("title"))
+            "rich_text" -> plain(p.optJSONArray("rich_text"))
+            "select" -> p.optJSONObject("select")?.optString("name")
+            "status" -> p.optJSONObject("status")?.optString("name")
+            "multi_select" -> p.optJSONArray("multi_select")?.let { a -> (0 until a.length()).joinToString(" ") { a.getJSONObject(it).optString("name") } }
+            "number" -> if (p.isNull("number")) null else p.optDouble("number").toString()
+            else -> null
+        }
+    }
+
+    /** 數字欄；如果 ChatGPT 填在文字欄（例如「NT$120」）也盡量讀出來 */
+    fun number(p: JSONObject?): Double? {
+        p ?: return null
+        if (p.optString("type") == "number") return if (p.isNull("number")) null else p.optDouble("number").takeIf { !it.isNaN() }
+        val t = text(p) ?: return null
+        return Regex("""\d[\d,]*(?:\.\d+)?""").find(t)?.value?.replace(",", "")?.toDoubleOrNull()
+    }
+
+    fun date(p: JSONObject?, zone: ZoneId): LocalDate? {
+        val start = p?.optJSONObject("date")?.optString("start")?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching {
+            if (start.length > 10) OffsetDateTime.parse(start).atZoneSameInstant(zone).toLocalDate() else LocalDate.parse(start)
+        }.getOrNull()
+    }
+
+    /** 標題（頁面、資料來源） */
+    fun titleOf(obj: JSONObject): String {
+        obj.optJSONArray("title")?.let { plain(it).takeIf { s -> s.isNotBlank() }?.let { s -> return s } }
+        val props = obj.optJSONObject("properties") ?: return ""
+        for (k in props.keys()) {
+            val p = props.optJSONObject(k) ?: continue
+            if (p.optString("type") == "title") return plain(p.optJSONArray("title"))
+        }
+        return ""
+    }
+}
