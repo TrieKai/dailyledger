@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 指紋解鎖 -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Notion 匯入期間的前景服務（SyncKeepAliveService） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".LedgerApplication"
@@ -105,5 +109,10 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_small" />
         </receiver>
+
+        <service
+            android:name=".notion.SyncKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

@@ -103,6 +103,7 @@ class NotionApi(private val token: String) {
         private val client = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .addInterceptor(RetryOnIoInterceptor())
             .build()
     }
 }
@@ -266,6 +267,8 @@ object NotionSync {
         if (token.isEmpty() || dsId.isEmpty()) return 0
         lastAttempt = System.currentTimeMillis()
         _state.update { it.copy(syncing = true) }
+        // 一次匯入上百筆要好幾分鐘：同步期間維持前景服務，關掉螢幕也不會被系統中斷
+        SyncKeepAliveService.start(context)
         val api = NotionApi(token)
         val repo = Repo.get(context)
         val zone = ZoneId.systemDefault()
@@ -345,7 +348,8 @@ object NotionSync {
                                 .put(InboxSchema.RESULT, JSONObject().put("rich_text", JSONArray().put(JSONObject().put("type", "text").put("text", JSONObject().put("content", result))))),
                         ),
                     )
-                    delay(350) // Notion 平均每秒 3 次請求
+                    // Notion 平均每秒 3 次請求；每筆的寫回本身就要 200～300ms，再等 150ms 就不會超過
+                    delay(150)
                 }
                 if (imported.isNotEmpty()) repo.changed()
             }
@@ -361,7 +365,8 @@ object NotionSync {
         } catch (e: NotionException) {
             failed = true
             authFailed = e.code == 401
-            e.message.orEmpty()
+            // 同步中 code 0 只會是連線失敗（可重試的請求已自動重試 5 次）；已匯入的列都勾了「已匯入」，下次只會匯入剩下的
+            if (e.code == 0) "Notion 連線中斷（已自動重試 5 次），下次同步會從中斷處接著匯入" else e.message.orEmpty()
         } catch (e: Exception) {
             failed = true
             // [R2B] 更多頁會顯示這段原因：不是中文的例外訊息不直接秀出來
