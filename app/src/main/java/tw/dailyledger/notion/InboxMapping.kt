@@ -26,6 +26,9 @@ sealed interface InboxMapping {
     data object NoAccount : InboxMapping
 
     companion object {
+        /** 換算規則會改變既有帳目時提高版本，讓下次同步重新換算舊資料。 */
+        const val VERSION = 2
+
         /** 備註最多存這麼多字 */
         const val NOTE_MAX = 100
 
@@ -41,7 +44,7 @@ sealed interface InboxMapping {
             val type = matcher.type(row.type, parsed.income, row.text)
             val category = matcher.category(type, row.category, row.text)
             val account = matcher.account(row.account, row.text, defaultAccountId) ?: return NoAccount
-            val note = row.note ?: matcher.note(parsed.rest, category, account)
+            val note = row.note ?: if (row.amount != null) row.title else matcher.note(parsed.rest, category, account)
             return Fields(
                 type = type,
                 amount = (amount * 100).roundToLong(),

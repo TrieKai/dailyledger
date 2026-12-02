@@ -42,9 +42,9 @@ import java.util.concurrent.TimeUnit
 /**
  * 以 Notion 為準：把收件匣上的修改與刪除讀回 app（ChatGPT 寫入的資料是唯一的來源）。
  *
- * 匯入只讀「已匯入」沒勾的列，而且每列只匯入一次，之後在 Notion 改的內容不會回到 app。
+ * 匯入只讀「已匯入」沒勾的列。已匯入帳目的修改由這裡讀回。
  * 這裡在每次匯入成功後執行（背景定時同步、開 App 時的同步、Notion 頁面的按鈕都經過 NotionSync.sync）：
- * - 讀取上次之後修改過的收件匣頁面；第一次、以及距上次完整讀取超過 6 小時時讀全部。
+ * - 讀取上次之後修改過的收件匣頁面；首次同步、換算規則更新後、距上次完整讀取超過 6 小時時讀全部。
  * - 每個已匯入的頁面用匯入的同一套規則（[InboxMapping]）重新換算；類型、金額、日期、分類、帳戶、備註
  *   任何一項不同，就更新 autoKey 是 `notion:<頁面 ID>` 的那筆。標籤、照片、星號、建立時間不動。
  * - 完整讀取、而且整個收件匣都讀完時，app 裡有、收件匣沒有的頁面逐頁向 Notion 確認：已刪除、在垃圾桶，
@@ -57,6 +57,7 @@ import java.util.concurrent.TimeUnit
 object NotionMirror {
     private const val TAG = "NotionMirror"
     private const val PREFS = "notion_mirror"
+    private const val APPLIED_MAPPING_VERSION = "applied_mapping_version"
     private const val DRYRUN_FILE = "notion-mirror-dryrun"
     private const val REPORT_FILE = "notion-mirror-report.txt"
     private const val CHANNEL = "notion_import" // 和匯入共用「ChatGPT 記帳匯入」通知頻道
@@ -64,6 +65,9 @@ object NotionMirror {
 
     /** 至少這麼久讀一次全部；刪除也要到那時才會發現 */
     private const val FULL_EVERY_MS = 6 * 3600_000L
+
+    internal fun fullReadDue(appliedMappingVersion: Int, lastFull: Long, now: Long): Boolean =
+        appliedMappingVersion != InboxMapping.VERSION || now - lastFull > FULL_EVERY_MS
 
     /** Notion 每個整合平均每秒約 3 次請求 */
     private const val PACE_MS = 350L
@@ -116,8 +120,11 @@ object NotionMirror {
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val since = prefs.getString("since", null)
-        val full = !apply || since == null || !prefs.getBoolean("applied", false) ||
-            now - prefs.getLong("last_full", 0) > FULL_EVERY_MS
+        val full = !apply || since == null || fullReadDue(
+            appliedMappingVersion = prefs.getInt(APPLIED_MAPPING_VERSION, 0),
+            lastFull = prefs.getLong("last_full", 0),
+            now = now,
+        )
 
         val repo = Repo.get(app)
         val dao = repo.dao
@@ -233,12 +240,16 @@ object NotionMirror {
             if (updates.isNotEmpty() || gone.isNotEmpty()) repo.changed()
         }
 
-        // 收件匣讀完才推進「讀到哪裡」，沒讀完的下次重讀
-        prefs.edit().apply {
-            if (scanError == null && newest != null) putString("since", newest)
-            if (full && scanError == null) putLong("last_full", now)
-            if (apply) putBoolean("applied", true)
-        }.apply()
+        // 收件匣讀完且已套用才記錄進度。規則更新後，完整套用舊資料才記錄版本。
+        if (apply && scanError == null) {
+            prefs.edit().apply {
+                if (newest != null) putString("since", newest)
+                if (full) {
+                    putLong("last_full", now)
+                    putInt(APPLIED_MAPPING_VERSION, InboxMapping.VERSION)
+                }
+            }.apply()
+        }
 
         Log.i(TAG, "pages $pages in $requests requests, updates ${updates.size}, deletions ${gone.size}, problems ${problems.size}" + if (deletionNote != null) ", deletions held" else "")
         if (full || scanError != null || updates.isNotEmpty() || gone.isNotEmpty() || problems.isNotEmpty()) {

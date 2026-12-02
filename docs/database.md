@@ -25,4 +25,4 @@
 | 檔案 | 內容 |
 |---|---|
 | `notion` | `token`（Notion 金鑰）、`data_source`、`database`、`title`、`message` 等 |
-| `notion_mirror` | 讀回的進度：`since`（讀到哪個修改時間）、`last_full`（上次完整讀取）、`applied` |
+| `notion_mirror` | 讀回的進度：`since`（已套用到哪個修改時間）、`last_full`（上次完整讀取並套用）、`applied_mapping_version`（完整套用的換算規則版本） |

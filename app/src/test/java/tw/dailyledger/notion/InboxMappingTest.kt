@@ -50,6 +50,16 @@ class InboxMappingTest {
     }
 
     @Test
+    fun structuredAmountPreservesTheTitleVerbatim() {
+        val titles = listOf("50嵐", "7-11", "iPhone 16", "維他命 B12，2瓶", "買 100 元禮券")
+        for (title in titles) {
+            val f = fields(row(title, amount = 45.0))
+            assertEquals(4500L, f.amount)
+            assertEquals(title, f.note)
+        }
+    }
+
+    @Test
     fun quantityInTitleIsNotUsedAsAnAmount() {
         val f = fields(row("咖啡 (12杯) 10"))
         assertEquals(1000L, f.amount)
