@@ -30,6 +30,7 @@ object QuickParse {
     private val monthDay = Regex("""(?<![\d.])(\d{1,2})/(\d{1,2})(?![\d/])""")
     private val chineseDate = Regex("""(\d{1,2})月(\d{1,2})[日號号]?""")
     private val number = Regex("""(?:NT\$|NTD|\$|＄)?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*(元|塊錢|塊|圓|TWD|NTD)?""")
+    private val parenthesizedQuantity = Regex("""[（(]\s*\d[\d,]*(?:\.\d+)?\s*\p{L}+\s*[）)]""")
     private val fillerWords = listOf("總共", "一共", "花了", "花費", "付了", "共")
 
     fun parse(text: String, today: LocalDate = LocalDate.now()): Parsed {
@@ -59,10 +60,12 @@ object QuickParse {
         // 「今天」之類的字就算日期已經從別處取得也拿掉
         for (w in listOf("今天", "今日")) rest = rest.replace(w, " ")
 
-        // 金額：有「元／$」標記的優先，否則取最大的數字（「2杯咖啡 240」→ 240）
+        // 括號內帶單位的數字（「2包」）留在備註。有「元／$」標記的優先，否則取最大的數字。
+        val quantities = parenthesizedQuantity.findAll(rest).map { it.range }.toList()
         val nums = number.findAll(rest).mapNotNull { m ->
             val v = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: return@mapNotNull null
             val marked = m.groupValues[2].isNotEmpty() || m.value.trimStart().let { it.startsWith("$") || it.startsWith("＄") || it.startsWith("NT") }
+            if (!marked && quantities.any { m.range.first in it }) return@mapNotNull null
             Triple(m, v, marked)
         }.filter { it.second > 0 }.toList()
         val pick = nums.filter { it.third }.maxByOrNull { it.second } ?: nums.maxByOrNull { it.second }

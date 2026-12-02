@@ -43,6 +43,22 @@ class InboxMappingTest {
     }
 
     @Test
+    fun quantityInTitleStaysInTheNote() {
+        val f = fields(row("金針菇（2包）", amount = 30.0))
+        assertEquals(3000L, f.amount)
+        assertEquals("金針菇（2包）", f.note)
+    }
+
+    @Test
+    fun quantityInTitleIsNotUsedAsAnAmount() {
+        val f = fields(row("咖啡 (12杯) 10"))
+        assertEquals(1000L, f.amount)
+        assertEquals("咖啡 (12杯)", f.note)
+        assertSame(InboxMapping.NoAmount, InboxMapping.of(row("金針菇（2包）"), matcher, wallet.id, today))
+        assertEquals(3000L, fields(row("金針菇（2包）（30元）")).amount)
+    }
+
+    @Test
     fun categoryFromTitle() {
         val f = fields(row("午餐 120"))
         assertEquals(EntryType.EXPENSE, f.type)
