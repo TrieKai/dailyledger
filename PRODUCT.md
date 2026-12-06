@@ -31,7 +31,7 @@ android
 
 ## Capabilities and Constraints
 
-- Android 原生 App：Kotlin、Jetpack Compose、Material 3；minSdk 26、targetSdk 35。資料庫 Room（目前 v3），桌面小工具用 Glance。
+- Android 原生 App：Kotlin、Jetpack Compose、Material 3；minSdk 26、targetSdk 35。資料庫 Room（目前 v4），桌面小工具用 Glance。
 - 介面只有繁體中文；金額以新台幣為本位幣，支援外幣帳戶與匯率。
 - 不需要帳號。資料存在手機本機，另有本機每日自動備份、匯出備份檔、CSV 匯出，以及透過 Android 系統備份到使用者自己的 Google 帳戶（上限 25MB）。
 - 連網取得的資料：匯率、股價、國定假日；海外股價需要使用者自己的 Alpha Vantage 免費金鑰，日股、港股只能手動輸入。

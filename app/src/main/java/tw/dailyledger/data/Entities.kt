@@ -201,6 +201,10 @@ data class Template(
     val active: Boolean = true,
 )
 
+/** 保留已處理的 Notion 頁面 ID，即使固定收支後來從 App 刪除。 */
+@Entity(tableName = "notion_schedule_receipts")
+data class NotionScheduleReceipt(@PrimaryKey val pageId: String, val result: String)
+
 @Entity(tableName = "budgets")
 data class Budget(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

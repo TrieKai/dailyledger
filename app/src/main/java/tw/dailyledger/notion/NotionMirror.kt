@@ -168,7 +168,9 @@ object NotionMirror {
                     if (edited.isNotEmpty() && (newest == null || edited > newest)) newest = edited
                     if (page.optBoolean("in_trash") || page.optBoolean("archived")) continue
                     val cur = byPage[id] ?: continue // 還沒匯入：交給匯入
-                    when (val m = InboxMapping.of(NotionRows.parse(page, zone), matcher, cur.accountId, today)) {
+                    val row = NotionRows.parse(page, zone)
+                    if (!row.isSingleEntry) continue
+                    when (val m = InboxMapping.of(row, matcher, cur.accountId, today)) {
                         // 帳戶沒寫時沿用這筆帳原本的帳戶（匯入時則是用上次的帳戶）
                         InboxMapping.NoAmount -> problems += "${describe(cur, cats)}：Notion 上沒有可用的金額"
                         InboxMapping.NoAccount -> problems += "${describe(cur, cats)}：App 裡沒有可用的帳戶"

@@ -90,6 +90,8 @@ class LedgerMatcher(categories: List<Category>, accounts: List<Account>) {
     private val cats = categories.filter { !it.archived }
     private val accs = accounts.filter { !it.archived }
 
+    fun accountByExactName(name: String): Account? = accs.singleOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+
     /** 關鍵字 → 預設分類名稱（只有帳本裡真的有這個分類時才用） */
     private val categoryAliases = mapOf(
         "早餐" to listOf("早餐", "早午餐"),

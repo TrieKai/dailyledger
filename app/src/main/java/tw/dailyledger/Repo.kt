@@ -26,6 +26,7 @@ import tw.dailyledger.data.Installment
 import tw.dailyledger.data.LedgerDatabase
 import tw.dailyledger.data.Loan
 import tw.dailyledger.data.LoanEvent
+import tw.dailyledger.data.NotionScheduleReceipt
 import tw.dailyledger.data.PriceHistory
 import tw.dailyledger.data.Rate
 import tw.dailyledger.data.Seed
@@ -755,6 +756,12 @@ class Repo(val app: Context) {
     }
 
     // [G4] ---------------- 固定收支：暫停／恢復、編輯 ----------------
+
+    suspend fun importNotionSchedule(receipt: NotionScheduleReceipt, template: Template): Boolean {
+        val created = genMutex.withLock { dao.insertNotionSchedule(receipt, template) }
+        if (created) runGenerators()
+        return created
+    }
 
     /**
      * [G4] 打開或暫停固定收支。恢復時 backfill = false：暫停期間漏掉的期數跳過不記，

@@ -2,6 +2,7 @@ package tw.dailyledger.notion
 
 import org.json.JSONArray
 import org.json.JSONObject
+import tw.dailyledger.data.Freq
 import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
@@ -17,16 +18,21 @@ object InboxSchema {
     const val ACCOUNT = "帳戶"
     const val DATE = "日期"
     const val NOTE = "備註"
+    const val OPERATION = "操作"
+    const val FREQUENCY = "頻率"
+    const val SCHEDULE = "固定收支"
     const val DONE = "已匯入"
     const val RESULT = "匯入結果"
 
     const val DESCRIPTION =
         "日常帳本 App 的記帳收件匣：一筆一列。名稱寫品項（例如 午餐），金額填數字，類型選支出或收入，" +
-            "日期填當天（台灣時間），分類、帳戶知道才填，已匯入不要勾。App 匯入後會自動勾選並寫上匯入結果。"
+            "單筆帳的操作與頻率留空，日期填交易日（台灣時間）。設定固定收支時，選操作「固定收支」、填頻率、帳戶及首次記帳日。" +
+            "已匯入不要勾，App 會回寫匯入結果。"
 
     /** 建立資料庫用的欄位定義（標題欄另外處理） */
     fun columns(): JSONObject {
         fun text() = JSONObject().put("rich_text", JSONObject())
+        val schedule = scheduleColumns()
         return JSONObject()
             .put(AMOUNT, JSONObject().put("number", JSONObject().put("format", "number_with_commas")))
             .put(
@@ -45,8 +51,20 @@ object InboxSchema {
             .put(ACCOUNT, text())
             .put(DATE, JSONObject().put("date", JSONObject()))
             .put(NOTE, text())
+            .put(OPERATION, schedule.get(OPERATION))
+            .put(FREQUENCY, schedule.get(FREQUENCY))
             .put(DONE, JSONObject().put("checkbox", JSONObject()))
             .put(RESULT, text())
+    }
+
+    fun scheduleColumns(): JSONObject {
+        fun select(names: List<String>): JSONObject = JSONObject().put(
+            "select",
+            JSONObject().put("options", JSONArray(names.map { JSONObject().put("name", it) })),
+        )
+        return JSONObject()
+            .put(OPERATION, select(listOf(SCHEDULE)))
+            .put(FREQUENCY, select(Freq.labels))
     }
 
     fun allColumns(): JSONObject = columns().put(TITLE, JSONObject().put("title", JSONObject()))
@@ -63,9 +81,12 @@ data class InboxRow(
     val date: LocalDate?,
     val note: String?,
     val createdDate: LocalDate?,
+    val operation: String? = null,
+    val frequency: String? = null,
 ) {
     /** 拿來對分類、帳戶的整段文字 */
     val text: String get() = listOfNotNull(title, category, account, note).joinToString(" ")
+    val isSingleEntry: Boolean get() = operation == null && frequency == null
 }
 
 object NotionRows {
@@ -88,6 +109,8 @@ object NotionRows {
             note = text(byName(InboxSchema.NOTE))?.trim()?.ifEmpty { null },
             createdDate = page.optString("created_time").takeIf { it.isNotEmpty() }
                 ?.let { runCatching { Instant.parse(it).atZone(zone).toLocalDate() }.getOrNull() },
+            operation = text(byName(InboxSchema.OPERATION))?.trim()?.ifEmpty { null },
+            frequency = text(byName(InboxSchema.FREQUENCY))?.trim()?.ifEmpty { null },
         )
     }
 

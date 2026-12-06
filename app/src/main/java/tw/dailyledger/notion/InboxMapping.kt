@@ -36,14 +36,22 @@ sealed interface InboxMapping {
          * [defaultAccountId]：這一列沒寫帳戶、文字裡也對不到帳戶時用的帳戶。
          * 匯入時是上次用的帳戶；讀回修改時是這筆帳原本的帳戶。
          */
-        fun of(row: InboxRow, matcher: LedgerMatcher, defaultAccountId: Long, today: LocalDate): InboxMapping {
+        fun of(
+            row: InboxRow,
+            matcher: LedgerMatcher,
+            defaultAccountId: Long,
+            today: LocalDate,
+            requireNamedAccount: Boolean = false,
+        ): InboxMapping {
             val created = row.createdDate ?: today
             val parsed = QuickParse.parse(row.title, created)
             val amount = row.amount ?: parsed.amount
             if (amount == null || !(amount > 0) || amount > 1e10) return NoAmount
             val type = matcher.type(row.type, parsed.income, row.text)
             val category = matcher.category(type, row.category, row.text)
-            val account = matcher.account(row.account, row.text, defaultAccountId) ?: return NoAccount
+            val account = if (requireNamedAccount) row.account?.let(matcher::accountByExactName)
+                else matcher.account(row.account, row.text, defaultAccountId)
+            if (account == null) return NoAccount
             val note = row.note ?: if (row.amount != null) row.title else matcher.note(parsed.rest, category, account)
             return Fields(
                 type = type,

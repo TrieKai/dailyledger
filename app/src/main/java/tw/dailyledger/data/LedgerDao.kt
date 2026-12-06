@@ -183,6 +183,9 @@ interface LedgerDao {
     @Query("SELECT * FROM entries WHERE id = :id")
     suspend fun entry(id: Long): Entry?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM entries WHERE autoKey = :autoKey)")
+    suspend fun hasEntryWithAutoKey(autoKey: String): Boolean
+
     @Query("SELECT COUNT(*) FROM entries")
     fun entryCount(): Flow<Int>
 
@@ -259,6 +262,20 @@ interface LedgerDao {
 
     @Query("DELETE FROM templates WHERE id = :id")
     suspend fun deleteTemplate(id: Long)
+
+    @Query("SELECT result FROM notion_schedule_receipts WHERE pageId = :pageId")
+    suspend fun notionScheduleResult(pageId: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNotionScheduleReceipt(receipt: NotionScheduleReceipt): Long
+
+    @Transaction
+    suspend fun insertNotionSchedule(receipt: NotionScheduleReceipt, template: Template): Boolean {
+        if (hasEntryWithAutoKey("notion:${receipt.pageId}")) return false
+        if (insertNotionScheduleReceipt(receipt) == -1L) return false
+        insertTemplate(template)
+        return true
+    }
 
     // ---------- 預算 ----------
     @Query("SELECT * FROM budgets WHERE bookId = :bookId")

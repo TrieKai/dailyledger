@@ -38,6 +38,8 @@ import tw.dailyledger.R
 import tw.dailyledger.Repo
 import tw.dailyledger.data.Entry
 import tw.dailyledger.data.EntryType
+import tw.dailyledger.data.Freq
+import tw.dailyledger.data.NotionScheduleReceipt
 import tw.dailyledger.data.Tag
 import tw.dailyledger.domain.LedgerMatcher
 import tw.dailyledger.formatMoney
@@ -118,6 +120,7 @@ object NotionSync {
     private const val WORK = "notion-import"
     private const val CHANNEL = "notion_import"
     private const val TAG_NAME = "ChatGPT"
+    private const val SCHEDULE_COLUMNS_SOURCE = "schedule_columns_source"
 
     data class State(
         val hasToken: Boolean = false,
@@ -222,7 +225,9 @@ object NotionSync {
         val props = ds.optJSONObject("properties") ?: JSONObject()
         val missing = JSONObject()
         val cols = InboxSchema.columns()
-        for (k in cols.keys()) if (!props.has(k)) missing.put(k, cols.get(k))
+        for (k in cols.keys()) {
+            if (k != InboxSchema.OPERATION && k != InboxSchema.FREQUENCY && !props.has(k)) missing.put(k, cols.get(k))
+        }
         if (missing.length() > 0) api.call("PATCH", "data_sources/$dataSourceId", JSONObject().put("properties", missing))
         val dbId = ds.optJSONObject("parent")?.optString("database_id").orEmpty()
         link(context, dataSourceId, dbId, NotionRows.titleOf(ds).ifBlank { "Notion 資料庫" })
@@ -230,7 +235,7 @@ object NotionSync {
 
     private fun link(context: Context, dsId: String, dbId: String, title: String) {
         prefs(context).edit().putString("data_source", dsId).putString("database", dbId).putString("title", title)
-            .remove("failed").remove("auth_failed").apply()
+            .remove(SCHEDULE_COLUMNS_SOURCE).remove("failed").remove("auth_failed").apply()
         _state.update { it.copy(linked = true, title = title, databaseId = dbId, message = "已連結，等待第一次同步", failed = false, authFailed = false) }
         schedule(context)
     }
@@ -270,6 +275,30 @@ object NotionSync {
 
     private class ImportResult(val imported: Int, val succeeded: Boolean)
 
+    private suspend fun prepareScheduleColumns(context: Context, api: NotionApi, dsId: String): String? {
+        val prefs = prefs(context)
+        if (prefs.getString(SCHEDULE_COLUMNS_SOURCE, "") == dsId) return null
+        val path = "data_sources/$dsId"
+        val props = api.call("GET", path).getJSONObject("properties")
+        val required = InboxSchema.scheduleColumns()
+        val missing = JSONObject()
+        for (name in required.keys()) {
+            val column = props.optJSONObject(name)
+            if (column == null) missing.put(name, required.get(name))
+            else if (column.optString("type") != "select") return "固定收支的「$name」需要是 Notion 的單選欄位"
+        }
+        if (missing.length() > 0) {
+            try {
+                api.call("PATCH", path, JSONObject().put("properties", missing))
+            } catch (e: NotionException) {
+                if (e.code != 403 && e.code != 400) throw e
+                return "無法新增固定收支欄位，請確認 Notion 整合有更新資料庫的權限"
+            }
+        }
+        prefs.edit().putString(SCHEDULE_COLUMNS_SOURCE, dsId).apply()
+        return null
+    }
+
     /** 匯入；沒有連結時是 null。失敗原因記在狀態與設定裡 */
     private suspend fun importInbox(context: Context, background: Boolean): ImportResult? {
         val token = token(context)
@@ -283,11 +312,13 @@ object NotionSync {
         val repo = Repo.get(context)
         val zone = ZoneId.systemDefault()
         val imported = mutableListOf<String>()
+        val schedules = mutableListOf<String>()
         var skipped = 0
         var failed = false
         var authFailed = false
         val message = try {
             repo.ensureSeeded()
+            val scheduleSetupMessage = prepareScheduleColumns(context, api, dsId)
             val rows = mutableListOf<InboxRow>()
             var cursor: String? = null
             var pages = 0
@@ -316,29 +347,51 @@ object NotionSync {
                     ?: dao.insertTag(Tag(name = TAG_NAME, color = 0xFF10A37F))
                 val today = LocalDate.now()
                 for (row in rows) {
-                    val result = when (val m = InboxMapping.of(row, matcher, repo.settings.lastAccount.value, today)) {
-                        InboxMapping.NoAmount -> {
-                            skipped++
-                            "沒有匯入：找不到金額。填好「金額」後，取消勾選「已匯入」就會重試"
+                    val result = dao.notionScheduleResult(row.pageId) ?: when {
+                        !row.isSingleEntry -> when (val schedule = NotionSchedule.from(row, matcher, today, bookId, tagId)) {
+                            is NotionSchedule.Invalid -> {
+                                skipped++
+                                "沒有建立固定收支：${schedule.message}。修正後取消勾選「已匯入」即可重試"
+                            }
+                            is NotionSchedule.Valid -> {
+                                val template = schedule.template
+                                val start = LocalDate.ofEpochDay(template.startDay)
+                                val createdResult = "已建立固定收支：${template.name}・${Freq.labels[template.freq]}・首次記帳日 $start"
+                                if (repo.importNotionSchedule(NotionScheduleReceipt(row.pageId, createdResult), template)) {
+                                    schedules += template.name
+                                    createdResult
+                                } else {
+                                    dao.notionScheduleResult(row.pageId) ?: run {
+                                        skipped++
+                                        "沒有建立固定收支：這一列已記成單筆。請新增一列固定收支設定"
+                                    }
+                                }
+                            }
                         }
-                        InboxMapping.NoAccount -> {
-                            skipped++
-                            "沒有匯入：App 裡沒有可用的帳戶"
-                        }
-                        is InboxMapping.Fields -> {
-                            val entry = Entry(
-                                bookId = bookId, type = m.type, amount = m.amount, accountId = m.account.id,
-                                categoryId = m.category?.id, note = m.note, epochDay = m.day.toEpochDay(),
-                                autoKey = "notion:${row.pageId}",
-                            )
-                            val id = dao.insertEntry(entry)
-                            val catLabel = m.category?.let { c -> c.parentId?.let { p -> "${categories[p]?.name}/${c.name}" } ?: c.name } ?: "未分類"
-                            if (id > 0) {
-                                dao.setEntryTags(id, listOf(tagId))
-                                imported += "${row.title.ifBlank { catLabel }} ${formatMoney(entry.amount)}"
-                                "已匯入：${m.day.monthValue}/${m.day.dayOfMonth} ${EntryType.label(m.type)} $catLabel・${m.account.name}・${formatMoney(entry.amount)}"
-                            } else {
-                                "之前已匯入過（不重複記帳）"
+                        else -> when (val m = InboxMapping.of(row, matcher, repo.settings.lastAccount.value, today)) {
+                            InboxMapping.NoAmount -> {
+                                skipped++
+                                "沒有匯入：找不到金額。填好「金額」後，取消勾選「已匯入」就會重試"
+                            }
+                            InboxMapping.NoAccount -> {
+                                skipped++
+                                "沒有匯入：App 裡沒有可用的帳戶"
+                            }
+                            is InboxMapping.Fields -> {
+                                val entry = Entry(
+                                    bookId = bookId, type = m.type, amount = m.amount, accountId = m.account.id,
+                                    categoryId = m.category?.id, note = m.note, epochDay = m.day.toEpochDay(),
+                                    autoKey = "notion:${row.pageId}",
+                                )
+                                val id = dao.insertEntry(entry)
+                                val catLabel = m.category?.let { c -> c.parentId?.let { p -> "${categories[p]?.name}/${c.name}" } ?: c.name } ?: "未分類"
+                                if (id > 0) {
+                                    dao.setEntryTags(id, listOf(tagId))
+                                    imported += "${row.title.ifBlank { catLabel }} ${formatMoney(entry.amount)}"
+                                    "已匯入：${m.day.monthValue}/${m.day.dayOfMonth} ${EntryType.label(m.type)} $catLabel・${m.account.name}・${formatMoney(entry.amount)}"
+                                } else {
+                                    "之前已匯入過（不重複記帳）"
+                                }
                             }
                         }
                     }
@@ -357,11 +410,12 @@ object NotionSync {
                 }
                 if (imported.isNotEmpty()) repo.changed()
             }
-            when {
-                imported.isEmpty() && skipped == 0 -> "沒有新的紀錄"
-                skipped == 0 -> "匯入 ${imported.size} 筆"
-                else -> "匯入 ${imported.size} 筆，${skipped} 筆無法匯入（原因寫在 Notion 的「匯入結果」）"
-            }
+            listOfNotNull(
+                "匯入 ${imported.size} 筆".takeIf { imported.isNotEmpty() },
+                "建立 ${schedules.size} 個固定收支".takeIf { schedules.isNotEmpty() },
+                "${skipped} 列無法匯入（原因寫在 Notion 的「匯入結果」）".takeIf { skipped > 0 },
+                scheduleSetupMessage,
+            ).joinToString("，").ifEmpty { "沒有新的紀錄" }
         } catch (e: CancellationException) {
             // [R3E] 被取消（離開頁面、背景工作被系統停掉）不是同步失敗：不寫進狀態和設定，只收掉「同步中」
             _state.update { it.copy(syncing = false) }
@@ -384,13 +438,16 @@ object NotionSync {
         edit.apply()
         val wasAuthFailed = _state.value.authFailed // [R2B]
         _state.update { it.copy(syncing = false, lastSync = if (failed) it.lastSync else now, message = message, failed = failed, authFailed = authFailed) }
-        if (background && imported.isNotEmpty()) notify(context, imported)
+        if (background && (imported.isNotEmpty() || schedules.isNotEmpty())) {
+            val title = if (schedules.isEmpty()) "從 Notion 匯入 ${imported.size} 筆" else "Notion 記帳同步完成"
+            notify(context, title, imported + schedules)
+        }
         // [R2B] 背景同步發現金鑰失效：只在第一次失效時通知一次，不會每 15 分鐘都跳
         if (background && authFailed && !wasAuthFailed) notifyAuthFailed(context)
-        return ImportResult(imported.size, succeeded = !failed)
+        return ImportResult(imported.size + schedules.size, succeeded = !failed)
     }
 
-    private fun notify(context: Context, items: List<String>) {
+    private fun notify(context: Context, title: String, items: List<String>) {
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "ChatGPT 記帳匯入", NotificationManager.IMPORTANCE_DEFAULT))
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
@@ -400,7 +457,7 @@ object NotionSync {
         val pi = PendingIntent.getActivity(context, 3, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("從 Notion 匯入 ${items.size} 筆")
+            .setContentTitle(title)
             .setContentText(items.take(3).joinToString("、") + if (items.size > 3) "…" else "")
             .setContentIntent(pi)
             .setAutoCancel(true)

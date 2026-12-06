@@ -5,14 +5,17 @@ import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
         Book::class, Member::class, Account::class, Category::class, Tag::class, Entry::class, EntryTag::class,
         Template::class, Budget::class, Installment::class, Loan::class, LoanEvent::class,
         StockTrade::class, StockPrice::class, Rate::class, Invoice::class, PriceHistory::class,
+        NotionScheduleReceipt::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 2, to = 3)],
 )
@@ -22,9 +25,19 @@ abstract class LedgerDatabase : RoomDatabase() {
     companion object {
         const val NAME = "ledger.db"
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `notion_schedule_receipts` (" +
+                        "`pageId` TEXT NOT NULL PRIMARY KEY, `result` TEXT NOT NULL)",
+                )
+            }
+        }
+
         fun build(context: Context): LedgerDatabase =
             Room.databaseBuilder(context.applicationContext, LedgerDatabase::class.java, NAME)
                 // v1 只有測試資料（已確認為空），直接重建；之後的版本要寫 Migration
+                .addMigrations(MIGRATION_3_4)
                 .fallbackToDestructiveMigrationFrom(1)
                 .build()
     }
