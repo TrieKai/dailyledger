@@ -12,6 +12,7 @@ import tw.dailyledger.data.EntryType
 import tw.dailyledger.data.Freq
 import tw.dailyledger.domain.LedgerMatcher
 import tw.dailyledger.domain.Recurrence
+import tw.dailyledger.templateWithActiveState
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -107,7 +108,60 @@ class NotionScheduleTest {
         val columns = InboxSchema.allColumns()
         val operation = columns.getJSONObject(InboxSchema.OPERATION).getJSONObject("select").getJSONArray("options")
         val frequency = columns.getJSONObject(InboxSchema.FREQUENCY).getJSONObject("select").getJSONArray("options")
-        assertEquals(InboxSchema.SCHEDULE, operation.getJSONObject(0).getString("name"))
+        assertEquals(
+            listOf(InboxSchema.SCHEDULE, InboxSchema.PAUSE_SCHEDULE, InboxSchema.RESUME_SCHEDULE),
+            (0 until operation.length()).map { operation.getJSONObject(it).getString("name") },
+        )
         assertEquals(Freq.labels, (0 until frequency.length()).map { frequency.getJSONObject(it).getString("name") })
+    }
+
+    @Test
+    fun pauseAndResumeNeedTheNameAndAcceptOptionalDisambiguation() {
+        val pause = monthly.copy(operation = InboxSchema.PAUSE_SCHEDULE, amount = null, date = null)
+        assertFalse(pause.isSingleEntry)
+        assertEquals(
+            NotionSchedule.SetActive("停車月費", false, EntryType.EXPENSE, "信用卡", Freq.MONTHLY),
+            map(pause),
+        )
+        val resume = pause.copy(operation = InboxSchema.RESUME_SCHEDULE, frequency = null, type = null, account = null)
+        assertEquals(NotionSchedule.SetActive("停車月費", true, null, null, null), map(resume))
+        assertTrue(map(pause.copy(title = "")) is NotionSchedule.Invalid)
+        assertTrue(map(pause.copy(frequency = "每三週")) is NotionSchedule.Invalid)
+        assertTrue(map(pause.copy(type = "其他")) is NotionSchedule.Invalid)
+    }
+
+    @Test
+    fun pausingPreservesProgressAndResumingSkipsPastMissedPeriods() {
+        val first = today.minusWeeks(4)
+        val template = (map(monthly.copy(date = first, frequency = "每週")) as NotionSchedule.Valid).template
+            .copy(generatedCount = 1, lastDay = first.toEpochDay())
+        val paused = templateWithActiveState(template, active = false, backfill = false, today = today)
+        assertEquals(template.copy(active = false), paused)
+        val resumed = templateWithActiveState(paused, active = true, backfill = false, today = today)
+        assertEquals(template.copy(generatedCount = 4), resumed)
+        assertEquals(today, Recurrence.occurrence(first, resumed.freq, resumed.generatedCount))
+        assertEquals(template, templateWithActiveState(paused, active = true, backfill = true, today = today))
+    }
+
+    @Test
+    fun upgradingAnInboxPreservesExistingSelectOptionsAndOnlyPatchesChangedColumns() {
+        val properties = InboxSchema.scheduleColumns()
+        properties.getJSONObject(InboxSchema.FREQUENCY).put("type", "select")
+        val existing = JSONObject(
+            """
+            {"type":"select","select":{"options":[
+              {"id":"create-id","name":"固定收支","color":"blue"},
+              {"id":"custom-id","name":"自訂"}
+            ]}}
+            """.trimIndent(),
+        )
+        properties.put(InboxSchema.OPERATION, existing)
+        val changes = InboxSchema.scheduleColumnUpdates(properties)
+        assertEquals(listOf(InboxSchema.OPERATION), changes.keys().asSequence().toList())
+        val updated = changes.getJSONObject(InboxSchema.OPERATION).getJSONObject("select").getJSONArray("options")
+        assertEquals("create-id", updated.getJSONObject(0).getString("id"))
+        assertEquals("custom-id", updated.getJSONObject(1).getString("id"))
+        assertEquals(InboxSchema.PAUSE_SCHEDULE, updated.getJSONObject(2).getString("name"))
+        assertEquals(InboxSchema.RESUME_SCHEDULE, updated.getJSONObject(3).getString("name"))
     }
 }

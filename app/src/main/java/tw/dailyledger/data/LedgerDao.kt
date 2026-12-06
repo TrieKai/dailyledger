@@ -254,6 +254,14 @@ interface LedgerDao {
     @Query("SELECT * FROM templates WHERE id = :id")
     suspend fun template(id: Long): Template?
 
+    @Query(
+        "SELECT t.* FROM templates t LEFT JOIN accounts a ON a.id = t.accountId " +
+            "WHERE t.bookId = :bookId AND t.name = :name COLLATE NOCASE " +
+            "AND (:type IS NULL OR t.type = :type) AND (:account IS NULL OR a.name = :account COLLATE NOCASE) " +
+            "AND (:frequency IS NULL OR t.freq = :frequency) LIMIT 2",
+    )
+    suspend fun templatesMatching(bookId: Long, name: String, type: Int?, account: String?, frequency: Int?): List<Template>
+
     @Insert
     suspend fun insertTemplate(t: Template): Long
 

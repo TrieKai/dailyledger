@@ -34,6 +34,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import tw.dailyledger.AppEvents
 import tw.dailyledger.MainActivity
+import tw.dailyledger.NotionScheduleUpdate
 import tw.dailyledger.R
 import tw.dailyledger.Repo
 import tw.dailyledger.data.Entry
@@ -121,6 +122,8 @@ object NotionSync {
     private const val CHANNEL = "notion_import"
     private const val TAG_NAME = "ChatGPT"
     private const val SCHEDULE_COLUMNS_SOURCE = "schedule_columns_source"
+    private const val SCHEDULE_COLUMNS_VERSION = "schedule_columns_version"
+    private const val REQUIRED_SCHEDULE_COLUMNS_VERSION = 2
 
     data class State(
         val hasToken: Boolean = false,
@@ -264,7 +267,7 @@ object NotionSync {
     }
 
     /**
-     * 匯入還沒勾「已匯入」的資料列；回傳匯入筆數。
+     * 匯入還沒勾「已匯入」的資料列；回傳新處理的列數。
      * 匯入成功後接著把收件匣上的修改與刪除讀回 app（NotionMirror，以 Notion 為準），讀回完成才返回。
      */
     suspend fun sync(context: Context, background: Boolean): Int {
@@ -277,25 +280,26 @@ object NotionSync {
 
     private suspend fun prepareScheduleColumns(context: Context, api: NotionApi, dsId: String): String? {
         val prefs = prefs(context)
-        if (prefs.getString(SCHEDULE_COLUMNS_SOURCE, "") == dsId) return null
+        if (prefs.getString(SCHEDULE_COLUMNS_SOURCE, "") == dsId &&
+            prefs.getInt(SCHEDULE_COLUMNS_VERSION, 0) == REQUIRED_SCHEDULE_COLUMNS_VERSION
+        ) return null
         val path = "data_sources/$dsId"
         val props = api.call("GET", path).getJSONObject("properties")
-        val required = InboxSchema.scheduleColumns()
-        val missing = JSONObject()
-        for (name in required.keys()) {
-            val column = props.optJSONObject(name)
-            if (column == null) missing.put(name, required.get(name))
-            else if (column.optString("type") != "select") return "固定收支的「$name」需要是 Notion 的單選欄位"
+        val updates = try {
+            InboxSchema.scheduleColumnUpdates(props)
+        } catch (e: IllegalArgumentException) {
+            return e.message
         }
-        if (missing.length() > 0) {
+        if (updates.length() > 0) {
             try {
-                api.call("PATCH", path, JSONObject().put("properties", missing))
+                api.call("PATCH", path, JSONObject().put("properties", updates))
             } catch (e: NotionException) {
                 if (e.code != 403 && e.code != 400) throw e
-                return "無法新增固定收支欄位，請確認 Notion 整合有更新資料庫的權限"
+                return "無法更新固定收支欄位，請確認 Notion 整合有更新資料庫的權限"
             }
         }
-        prefs.edit().putString(SCHEDULE_COLUMNS_SOURCE, dsId).apply()
+        prefs.edit().putString(SCHEDULE_COLUMNS_SOURCE, dsId)
+            .putInt(SCHEDULE_COLUMNS_VERSION, REQUIRED_SCHEDULE_COLUMNS_VERSION).apply()
         return null
     }
 
@@ -313,6 +317,7 @@ object NotionSync {
         val zone = ZoneId.systemDefault()
         val imported = mutableListOf<String>()
         val schedules = mutableListOf<String>()
+        val scheduleUpdates = mutableListOf<String>()
         var skipped = 0
         var failed = false
         var authFailed = false
@@ -351,7 +356,23 @@ object NotionSync {
                         !row.isSingleEntry -> when (val schedule = NotionSchedule.from(row, matcher, today, bookId, tagId)) {
                             is NotionSchedule.Invalid -> {
                                 skipped++
-                                "沒有建立固定收支：${schedule.message}。修正後取消勾選「已匯入」即可重試"
+                                "無法處理固定收支：${schedule.message}。修正後取消勾選「已匯入」即可重試"
+                            }
+                            is NotionSchedule.SetActive -> {
+                                when (val update = repo.updateNotionScheduleActive(
+                                    pageId = row.pageId, bookId = bookId, name = schedule.name, active = schedule.active,
+                                    type = schedule.type, account = schedule.account, frequency = schedule.frequency,
+                                )) {
+                                    is NotionScheduleUpdate.Applied -> {
+                                        scheduleUpdates += update.message
+                                        update.message
+                                    }
+                                    is NotionScheduleUpdate.AlreadyProcessed -> update.message
+                                    is NotionScheduleUpdate.Rejected -> {
+                                        skipped++
+                                        "無法處理固定收支：${update.reason}。修正後取消勾選「已匯入」即可重試"
+                                    }
+                                }
                             }
                             is NotionSchedule.Valid -> {
                                 val template = schedule.template
@@ -413,6 +434,7 @@ object NotionSync {
             listOfNotNull(
                 "匯入 ${imported.size} 筆".takeIf { imported.isNotEmpty() },
                 "建立 ${schedules.size} 個固定收支".takeIf { schedules.isNotEmpty() },
+                "處理 ${scheduleUpdates.size} 筆固定收支操作".takeIf { scheduleUpdates.isNotEmpty() },
                 "${skipped} 列無法匯入（原因寫在 Notion 的「匯入結果」）".takeIf { skipped > 0 },
                 scheduleSetupMessage,
             ).joinToString("，").ifEmpty { "沒有新的紀錄" }
@@ -438,13 +460,14 @@ object NotionSync {
         edit.apply()
         val wasAuthFailed = _state.value.authFailed // [R2B]
         _state.update { it.copy(syncing = false, lastSync = if (failed) it.lastSync else now, message = message, failed = failed, authFailed = authFailed) }
-        if (background && (imported.isNotEmpty() || schedules.isNotEmpty())) {
-            val title = if (schedules.isEmpty()) "從 Notion 匯入 ${imported.size} 筆" else "Notion 記帳同步完成"
-            notify(context, title, imported + schedules)
+        val synced = imported + schedules + scheduleUpdates
+        if (background && synced.isNotEmpty()) {
+            val title = if (schedules.isEmpty() && scheduleUpdates.isEmpty()) "從 Notion 匯入 ${imported.size} 筆" else "Notion 記帳同步完成"
+            notify(context, title, synced)
         }
         // [R2B] 背景同步發現金鑰失效：只在第一次失效時通知一次，不會每 15 分鐘都跳
         if (background && authFailed && !wasAuthFailed) notifyAuthFailed(context)
-        return ImportResult(imported.size + schedules.size, succeeded = !failed)
+        return ImportResult(synced.size, succeeded = !failed)
     }
 
     private fun notify(context: Context, title: String, items: List<String>) {

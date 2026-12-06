@@ -21,13 +21,15 @@ object InboxSchema {
     const val OPERATION = "操作"
     const val FREQUENCY = "頻率"
     const val SCHEDULE = "固定收支"
+    const val PAUSE_SCHEDULE = "暫停固定收支"
+    const val RESUME_SCHEDULE = "恢復固定收支"
     const val DONE = "已匯入"
     const val RESULT = "匯入結果"
 
     const val DESCRIPTION =
         "日常帳本 App 的記帳收件匣：一筆一列。名稱寫品項（例如 午餐），金額填數字，類型選支出或收入，" +
             "單筆帳的操作與頻率留空，日期填交易日（台灣時間）。設定固定收支時，選操作「固定收支」、填頻率、帳戶及首次記帳日。" +
-            "已匯入不要勾，App 會回寫匯入結果。"
+            "暫停或恢復時，選對應的操作並填排程全名。已匯入不要勾，App 會回寫匯入結果。"
 
     /** 建立資料庫用的欄位定義（標題欄另外處理） */
     fun columns(): JSONObject {
@@ -63,8 +65,34 @@ object InboxSchema {
             JSONObject().put("options", JSONArray(names.map { JSONObject().put("name", it) })),
         )
         return JSONObject()
-            .put(OPERATION, select(listOf(SCHEDULE)))
+            .put(OPERATION, select(listOf(SCHEDULE, PAUSE_SCHEDULE, RESUME_SCHEDULE)))
             .put(FREQUENCY, select(Freq.labels))
+    }
+
+    /** Notion 的選項更新會取代整份清單，所以送出更新時要保留原有選項。 */
+    internal fun scheduleColumnUpdates(properties: JSONObject): JSONObject {
+        val desired = scheduleColumns()
+        val updates = JSONObject()
+        for (name in desired.keys()) {
+            val column = properties.optJSONObject(name)
+            if (column == null) {
+                updates.put(name, desired.getJSONObject(name))
+                continue
+            }
+            require(column.optString("type") == "select") { "固定收支的「$name」需要是 Notion 的單選欄位" }
+            val existing = column.getJSONObject("select").getJSONArray("options")
+            val names = (0 until existing.length()).map { existing.getJSONObject(it).getString("name") }.toSet()
+            val wanted = desired.getJSONObject(name).getJSONObject("select").getJSONArray("options")
+            val added = (0 until wanted.length()).map(wanted::getJSONObject).filter { it.getString("name") !in names }
+            if (added.isEmpty()) continue
+
+            val keep = (0 until existing.length()).map { i ->
+                val option = existing.getJSONObject(i)
+                JSONObject().put("id", option.optString("id").ifEmpty { null }).put("name", option.getString("name"))
+            }
+            updates.put(name, JSONObject().put("select", JSONObject().put("options", JSONArray(keep + added))))
+        }
+        return updates
     }
 
     fun allColumns(): JSONObject = columns().put(TITLE, JSONObject().put("title", JSONObject()))

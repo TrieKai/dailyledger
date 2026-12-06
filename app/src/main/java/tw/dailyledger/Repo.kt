@@ -81,6 +81,12 @@ data class AccountState(
     val balance: Long get() = cash + market
 }
 
+internal sealed interface NotionScheduleUpdate {
+    data class Applied(val message: String) : NotionScheduleUpdate
+    data class AlreadyProcessed(val message: String) : NotionScheduleUpdate
+    data class Rejected(val reason: String) : NotionScheduleUpdate
+}
+
 /** 資料存取與商業邏輯的中心，整個 App 共用一個 */
 private const val PENDING_KEY = "names" // [FINAL2]
 
@@ -763,6 +769,40 @@ class Repo(val app: Context) {
         return created
     }
 
+    internal suspend fun updateNotionScheduleActive(
+        pageId: String,
+        bookId: Long,
+        name: String,
+        active: Boolean,
+        type: Int?,
+        account: String?,
+        frequency: Int?,
+    ): NotionScheduleUpdate {
+        val result = genMutex.withLock {
+            db.withTransaction {
+                dao.notionScheduleResult(pageId)?.let { return@withTransaction NotionScheduleUpdate.AlreadyProcessed(it) }
+                if (dao.hasEntryWithAutoKey("notion:$pageId")) {
+                    return@withTransaction NotionScheduleUpdate.Rejected("這一列已記成單筆，請新增一列操作")
+                }
+                val candidates = dao.templatesMatching(bookId, name, type, account, frequency)
+                val template = when (candidates.size) {
+                    0 -> return@withTransaction NotionScheduleUpdate.Rejected("目前帳本找不到符合的固定收支，請確認名稱與所填條件")
+                    1 -> candidates.single()
+                    else -> return@withTransaction NotionScheduleUpdate.Rejected("有多筆同名固定收支，請補上類型、帳戶或頻率")
+                }
+                val action = if (active) "恢復" else "暫停"
+                val message = "已${action}固定收支「${template.name.take(100)}」"
+                dao.insertNotionScheduleReceipt(NotionScheduleReceipt(pageId, message))
+                if (template.active != active) {
+                    dao.updateTemplate(templateWithActiveState(template, active, backfill = false, today = LocalDate.now()))
+                }
+                NotionScheduleUpdate.Applied(message)
+            }
+        }
+        if (result is NotionScheduleUpdate.Applied && active) runGenerators()
+        return result
+    }
+
     /**
      * [G4] 打開或暫停固定收支。恢復時 backfill = false：暫停期間漏掉的期數跳過不記，
      * 從今天（含）以後的第一期接著產生；generatedCount 只會往前推，autoKey 不會撞號。
@@ -770,8 +810,7 @@ class Repo(val app: Context) {
     suspend fun setTemplateActive(id: Long, on: Boolean, backfill: Boolean) {
         genMutex.withLock {
             val cur = dao.template(id) ?: return
-            val next = if (on && !cur.active && !backfill) cur.copy(generatedCount = missedPeriods(cur, LocalDate.now()).nextIndex) else cur
-            dao.updateTemplate(next.copy(active = on))
+            dao.updateTemplate(templateWithActiveState(cur, on, backfill, LocalDate.now()))
         }
         runGenerators()
     }
@@ -955,6 +994,12 @@ class Repo(val app: Context) {
             instance ?: Repo(context.applicationContext).also { instance = it }
         }
     }
+}
+
+internal fun templateWithActiveState(template: Template, active: Boolean, backfill: Boolean, today: LocalDate): Template {
+    val generated = if (active && !template.active && !backfill) missedPeriods(template, today).nextIndex
+        else template.generatedCount
+    return template.copy(active = active, generatedCount = generated)
 }
 
 /** 刪除後暫存，用來復原（含原本的標籤） */
